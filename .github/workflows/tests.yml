@@ -21,3 +21,88 @@ jobs:
       - run: python -m pip install --no-deps .
       - run: ssh-config-check --demo --format json
       - run: ssh-config-check --help
+  sshd-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --no-deps .
+      - name: Smoke-test against real sshd -T
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
+          fi
+          sudo mkdir -p -m 0755 /run/sshd
+          SSHD="$(command -v sshd || echo /usr/sbin/sshd)"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          ssh-keygen -q -t ed25519 -N '' -f "$TMPDIR/ssh_host_ed25519_key"
+          cat > "$TMPDIR/sshd_config" <<EOF
+          HostKey $TMPDIR/ssh_host_ed25519_key
+          PidFile $TMPDIR/sshd.pid
+          PermitRootLogin no
+          PasswordAuthentication no
+          PermitEmptyPasswords no
+          PubkeyAuthentication yes
+          StrictModes yes
+          KbdInteractiveAuthentication no
+          LogLevel INFO
+          X11Forwarding no
+          PermitUserEnvironment no
+          AllowAgentForwarding no
+          AllowTcpForwarding no
+          PermitTunnel no
+          MaxAuthTries 4
+
+          Match User deploy
+              AllowTcpForwarding local
+              MaxAuthTries 6
+              PermitRootLogin no
+          EOF
+          "$SSHD" -t -f "$TMPDIR/sshd_config"
+          "$SSHD" -T -f "$TMPDIR/sshd_config" -C user=root,host=client.example,addr=192.0.2.10 > "$TMPDIR/root.txt"
+          "$SSHD" -T -f "$TMPDIR/sshd_config" -C user=deploy,host=client.example,addr=192.0.2.10 > "$TMPDIR/deploy.txt"
+          ssh-config-check --effective "$TMPDIR/root.txt" --strict --format json > "$TMPDIR/root.json"
+          "$SSHD" -T -f "$TMPDIR/sshd_config" -C user=deploy,host=client.example,addr=192.0.2.10 \
+            | ssh-config-check --effective - --strict --format json > "$TMPDIR/deploy.json"
+          { printf '\357\273\277'; cat "$TMPDIR/root.txt"; } \
+            | ssh-config-check --effective - --strict --format json > "$TMPDIR/bom.json"
+          ssh-config-check --compare "$TMPDIR/root.txt" "$TMPDIR/deploy.txt" --strict --format json > "$TMPDIR/compare.json"
+          printf 'PermitRootLogin yes # inline comment\n' > "$TMPDIR/inline.conf"
+          if "$SSHD" -t -f "$TMPDIR/inline.conf" 2>/dev/null; then
+            echo "Expected sshd -t to reject inline comment" >&2
+            exit 1
+          fi
+          set +e
+          ssh-config-check --config "$TMPDIR/inline.conf" --strict --format json > "$TMPDIR/inline.json"
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          TMPDIR="$TMPDIR" python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from ssh_config_check.analyzer import VALUES
+
+          tmp = Path(os.environ["TMPDIR"])
+          root = json.loads((tmp / "root.json").read_text(encoding="utf-8"))
+          deploy = json.loads((tmp / "deploy.json").read_text(encoding="utf-8"))
+          bom = json.loads((tmp / "bom.json").read_text(encoding="utf-8"))
+          diff = json.loads((tmp / "compare.json").read_text(encoding="utf-8"))
+          inline = json.loads((tmp / "inline.json").read_text(encoding="utf-8"))
+
+          assert root["summary"] == {"INFO": len(VALUES)}, root["summary"]
+          assert bom["summary"] == {"INFO": len(VALUES)}, bom["summary"]
+          assert deploy["summary"] == {"INFO": len(VALUES)}, deploy["summary"]
+          deploy_map = {item["check"]: item for item in deploy["findings"] if item["check"] in VALUES}
+          assert deploy_map["allowtcpforwarding"]["value"] == "local", deploy_map["allowtcpforwarding"]
+          assert deploy_map["maxauthtries"]["value"] == "6", deploy_map["maxauthtries"]
+          assert {c["check"] for c in diff["changes"]} == {"allowtcpforwarding", "maxauthtries"}, diff["changes"]
+          assert diff["summary"]["BEFORE_UNKNOWN"] == 0 and diff["summary"]["AFTER_UNKNOWN"] == 0, diff["summary"]
+          assert any(f["check"] == "permitrootlogin" and f["status"] == "UNKNOWN" for f in inline["findings"]), inline["findings"]
+          print("sshd -T smoke test passed")
+          PY
